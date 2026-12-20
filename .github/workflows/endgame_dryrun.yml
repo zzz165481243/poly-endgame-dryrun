@@ -1,0 +1,37 @@
+name: Polymarket Endgame Dry-Run (24/7 Cloud)
+
+on:
+  schedule:
+    # 每 15 分钟自动云端扫描 + 记入模拟盘 + 回查结算（Public 仓库无限免费分钟数）
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  dry-run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Scan Endgame Opportunities & Settle Paper Trades
+        run: python scanner.py --budget 140 --record --settle
+
+      - name: Save updated paper_trades.db
+        if: always()
+        run: |
+          git config user.name "endgame-dryrun-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add paper_trades.db
+          git diff --cached --quiet || git commit -m "chore: paper-trade snapshot $(date -u +'%Y-%m-%d %H:%M UTC')"
+          git push
