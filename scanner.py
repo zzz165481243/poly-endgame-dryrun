@@ -642,7 +642,77 @@ def run_scan(
     return results
 
 
-def settle_paper_trades() -> None:
+def print_wallet_simulation(all_rows: List[sqlite3.Row], initial_usd: float = 140.0, max_pos_pct: float = 0.35) -> None:
+    """
+    按严格时间顺序回放真实小资金钱包（初始 initial_usd，单笔限仓 max_pos_pct，
+    买入实扣现金，结算回款后再复投，没现金自动跳过）。
+    """
+    if not all_rows:
+        return
+
+    events: List[Tuple[str, int, str, sqlite3.Row]] = []
+    for r in all_rows:
+        events.append((r["created_at"], 1, "OPEN", r))
+        if r["settled_at"]:
+            # 同一时间戳优先结算回款（priority 0）再开新仓（priority 1）
+            events.append((r["settled_at"], 0, "SETTLE", r))
+    events.sort(key=lambda x: (x[0], x[1], x[3]["id"]))
+
+    cash = initial_usd
+    positions: Dict[int, Dict[str, Any]] = {}
+    taken_cnt = 0
+    skipped_cnt = 0
+    realized_pnl = 0.0
+    settled_won = 0
+    settled_lost = 0
+
+    for _, _, kind, r in events:
+        rid = r["id"]
+        if kind == "OPEN":
+            equity = cash + sum(p["cost"] for p in positions.values())
+            max_pos = equity * max_pos_pct
+            avail = min(cash, max_pos, float(r["fill_usd"]))
+            if avail >= 10.0 and float(r["fill_usd"]) > 0:
+                ratio = avail / float(r["fill_usd"])
+                exp_net = float(r["expected_net_usd"] or 0.0) * ratio
+                cash -= avail
+                positions[rid] = {"cost": avail, "ratio": ratio, "exp_net": exp_net}
+                taken_cnt += 1
+            else:
+                skipped_cnt += 1
+        elif kind == "SETTLE" and rid in positions:
+            pos = positions.pop(rid)
+            real_net = float(r["realized_net_usd"] or 0.0) * pos["ratio"]
+            cash += pos["cost"] + real_net
+            realized_pnl += real_net
+            if r["status"] == "WON":
+                settled_won += 1
+            elif r["status"] in ("LOST", "TIE_50_50"):
+                settled_lost += 1
+
+    locked_cost = sum(p["cost"] for p in positions.values())
+    open_exp = sum(p["exp_net"] for p in positions.values())
+    realized_equity = initial_usd + realized_pnl
+    projected_equity = realized_equity + open_exp
+    realized_pct = (realized_pnl / initial_usd) * 100.0 if initial_usd > 0 else 0.0
+    projected_pct = ((realized_pnl + open_exp) / initial_usd) * 100.0 if initial_usd > 0 else 0.0
+
+    print(f" 【真实钱包分仓复利回放】初始本金: ${initial_usd:.2f} (¥{initial_usd*USD_TO_CNY:.1f}) | 单笔限仓: {max_pos_pct*100:.0f}%")
+    print(
+        f"   已落袋净值: ${realized_equity:.2f} (¥{realized_equity*USD_TO_CNY:.1f}, {realized_pct:+.2f}%) | "
+        f"可用现金: ${cash:.2f} | 在途持仓({len(positions)}笔): ${locked_cost:.2f}"
+    )
+    print(
+        f"   在途预期浮盈: +${open_exp:.2f} (¥{open_exp*USD_TO_CNY:.1f}) → "
+        f"预期结算后余额: ${projected_equity:.2f} (¥{projected_equity*USD_TO_CNY:.1f}, {projected_pct:+.2f}%)"
+    )
+    print(
+        f"   钱包实买: {taken_cnt} 笔 (已结算 {settled_won}胜/{settled_lost}负) | 现金用尽跳过: {skipped_cnt} 笔"
+    )
+    print("=" * 84)
+
+
+def settle_paper_trades(budget_usd: float = 140.0) -> None:
     """
     自动回查 paper_trades.db 中所有 OPEN 状态的模拟单，核验真实官方结算结果。
     """
@@ -722,6 +792,7 @@ def settle_paper_trades() -> None:
             pnl_str = f"实赚 ${x['realized_net_usd']:+.2f}" if x["realized_net_usd"] is not None else f"预期 +${x['expected_net_usd']:.2f}"
             print(f" #{x['id']:03d} [{x['status']:^9s}] {x['stage'][:12]:<12s} | 均价 ${x['vwap_ask']:.4f} | 投入 ${x['fill_usd']:.1f} | {pnl_str} | {x['question'][:42]} ({x['outcome']})")
     print("=" * 84)
+    print_wallet_simulation(all_rows, initial_usd=budget_usd, max_pos_pct=0.35)
 
 
 def main() -> None:
@@ -758,7 +829,7 @@ def main() -> None:
                     record=True,
                     show_rules=args.show_rules,
                 )
-                settle_paper_trades()
+                settle_paper_trades(budget_usd=args.budget)
             except KeyboardInterrupt:
                 print("\n已手动停止挂机。")
                 break
@@ -768,7 +839,7 @@ def main() -> None:
         return
 
     if args.settle and not args.record:
-        settle_paper_trades()
+        settle_paper_trades(budget_usd=args.budget)
         return
 
     run_scan(
@@ -785,7 +856,7 @@ def main() -> None:
         show_rules=args.show_rules,
     )
     if args.settle:
-        settle_paper_trades()
+        settle_paper_trades(budget_usd=args.budget)
 
 
 if __name__ == "__main__":
