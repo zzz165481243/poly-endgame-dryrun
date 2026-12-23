@@ -248,12 +248,31 @@ def extract_true_end_dt(market: dict, event: dict) -> Optional[datetime]:
     return end_dt
 
 
+def is_sports_market(market: dict, event: dict) -> bool:
+    """
+    识别体育赛事单场盘口（Polymarket 体育盘的 endDate 填的是开赛时间而非完赛时间，
+    因此必须严格依赖官方 ended=True / period=FT/VFT/FINAL，绝不能靠 now > endDate 判完赛）。
+    """
+    fee_type = str(market.get("feeType") or "").lower()
+    if market.get("sportsMarketType") or fee_type.startswith("sports"):
+        return True
+    if event.get("gameId") is not None or event.get("gameStartTime") or event.get("period") or event.get("score"):
+        return True
+    q = (market.get("question") or "").lower()
+    if any(tok in q for tok in (" vs. ", " vs ", "spread:", "o/u ", "moneyline")):
+        return True
+    res_src = (market.get("resolutionSource") or event.get("resolutionSource") or "").lower()
+    if any(dom in res_src for dom in ("nba.com", "nfl.com", "nhl.com", "mlb.com", "ncaa.com", "espn.com", "fifa.com", "uefa.com", "flashscore", "sofascore", "atptour.com", "wtatennis.com", "ufc.com", "euroleague")):
+        return True
+    return False
+
+
 def determine_event_stage(market: dict, event: dict, now: datetime) -> Tuple[str, Optional[float]]:
     """
     判定盘口所处阶段及距离真实截止时间的小时数（负数=已过真实截止时间）：
       - ENDED_WAITING_SETTLE: 体育赛事官方明确标记 ended=True / period=FT/VFT/F
-      - LIVE_IN_PLAY:         体育赛事仍在进行中（live=True 且未结束）→ 严禁当已完赛尾盘！
-      - POST_END_DATE:        非直播盘，且已过真实截止时间（含气象当地午夜修正）
+      - LIVE_IN_PLAY:         体育赛事未见官方终场标记（含刚开赛/进行中）→ 严禁当已完赛尾盘！
+      - POST_END_DATE:        非体育盘，且已过真实截止时间（含气象当地午夜修正）
       - NEAR_EXPIRY:          距离真实截止时间 <= max_hours
       - FAR_FUTURE:           距离截止太远
     """
@@ -266,6 +285,11 @@ def determine_event_stage(market: dict, event: dict, now: datetime) -> Tuple[str
 
     if ev_ended is True or period in ("FT", "VFT", "F", "FINAL", "AET", "PEN"):
         return "ENDED_WAITING_SETTLE", hours_to_end
+    if is_sports_market(market, event):
+        # 体育盘在官方明确标记 ended=True / FT 之前，一律不允许按 POST_END_DATE 放行
+        if hours_to_end is not None and hours_to_end > 0 and ev_live is not True:
+            return "NEAR_EXPIRY", hours_to_end
+        return "LIVE_IN_PLAY", hours_to_end
     if ev_live is True and ev_ended is not True:
         return "LIVE_IN_PLAY", hours_to_end
     if hours_to_end is not None and hours_to_end < 0:
