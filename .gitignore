@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 run.log
+scan_logs.jsonl
 *.bat
 *.ps1
 run_scheduled.py

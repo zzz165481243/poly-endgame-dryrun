@@ -24,14 +24,43 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Restore scan_logs.jsonl cache
+        uses: actions/cache@v4
+        with:
+          path: scan_logs.jsonl
+          key: scan-logs-${{ github.run_id }}
+          restore-keys: |
+            scan-logs-
+
       - name: Scan Endgame Opportunities & Settle Paper Trades
         run: python scanner.py --budget 140 --record --settle
 
-      - name: Save updated paper_trades.db
+      - name: Save updated paper_trades.db (only when paper_trades table changes)
         if: always()
         run: |
+          if [ -z "$(git status --porcelain paper_trades.db)" ]; then
+            echo "paper_trades.db unchanged, skip commit."
+            exit 0
+          fi
+          git show HEAD:paper_trades.db > /tmp/head_paper_trades.db
+          CHANGED=$(python3 -c "
+          import sqlite3
+          def sig(p):
+              c = sqlite3.connect(p)
+              rows = c.execute('SELECT id, status, settled_at, realized_net_usd FROM paper_trades ORDER BY id').fetchall()
+              c.close()
+              return rows
+          print('1' if sig('/tmp/head_paper_trades.db') != sig('paper_trades.db') else '0')
+          ")
+          rm -f /tmp/head_paper_trades.db
+          if [ "$CHANGED" = "0" ]; then
+            echo "No changes in paper_trades table (scan_logs only); restoring working tree and skipping commit."
+            git checkout -- paper_trades.db
+            exit 0
+          fi
+          DB_HASH=$(sha256sum paper_trades.db | cut -c1-8)
           git config user.name "endgame-dryrun-bot"
           git config user.email "bot@users.noreply.github.com"
           git add paper_trades.db
-          git diff --cached --quiet || git commit -m "chore: paper-trade snapshot $(date -u +'%Y-%m-%d %H:%M UTC')"
+          git diff --cached --quiet || git commit -m "chore(${DB_HASH}): paper-trade db $(date -u +'%Y-%m-%d %H:%M UTC')"
           git push
