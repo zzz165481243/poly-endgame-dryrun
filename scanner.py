@@ -34,6 +34,8 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 
+from verifiers import VerifyResult, verify_outcome
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -45,6 +47,7 @@ USD_TO_CNY = 7.25
 MAX_TOTAL_EXPOSURE_PCT = 0.70
 MAX_SAME_SOURCE_POSITIONS = 1
 DEFAULT_COST_PER_ROUNDTRIP_PCT = float(os.environ.get("COST_PER_ROUNDTRIP", "0.5"))
+RESIDUAL_RISK_PCT = float(os.environ.get("RESIDUAL_RISK_PCT", "0.003"))
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "paper_trades.db")
 SCAN_LOGS_JSONL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scan_logs.jsonl")
@@ -120,7 +123,8 @@ def safe_json_loads(raw: Any, default: Any) -> Any:
         return default
 
 
-def init_db(db_path: str = DB_PATH, readonly: bool = False) -> sqlite3.Connection:
+def init_db(db_path: Optional[str] = None, readonly: bool = False) -> sqlite3.Connection:
+    db_path = db_path or DB_PATH
     if readonly and os.path.exists(db_path):
         uri = f"file:{db_path}?mode=ro"
         return sqlite3.connect(uri, uri=True)
@@ -173,33 +177,83 @@ def init_db(db_path: str = DB_PATH, readonly: bool = False) -> sqlite3.Connectio
     return conn
 
 
-def append_scan_log_jsonl(entry: Dict[str, Any], path: str = SCAN_LOGS_JSONL) -> None:
+def append_scan_log_jsonl(entry: Dict[str, Any], path: Optional[str] = None) -> None:
     """
     将每轮扫描记录追加写入独立文件 scan_logs.jsonl（不写入 paper_trades.db，避免污染数据库与 CI 产生空提交）。
     """
-    with open(path, "a", encoding="utf-8") as f:
+    target = path or SCAN_LOGS_JSONL
+    with open(target, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
-def count_jsonl_scan_logs(path: str = SCAN_LOGS_JSONL) -> int:
-    if not os.path.exists(path):
+def count_jsonl_scan_logs(path: Optional[str] = None) -> int:
+    target = path or SCAN_LOGS_JSONL
+    if not os.path.exists(target):
         return 0
     cnt = 0
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
+    with open(target, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             if line.strip():
                 cnt += 1
     return cnt
 
 
-def get_source_keys(resolution_source: Optional[str], slug: Optional[str]) -> Tuple[str, str]:
+def ensure_paper_trades_verify_columns(conn: sqlite3.Connection) -> None:
+    """
+    懒迁移 paper_trades 独立验证字段（仅在实际写入新记录时调用，绝不改动历史记录）。
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(paper_trades)").fetchall()}
+    for col_name in ("verify_status", "verify_source", "verify_evidence", "verified_at"):
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE paper_trades ADD COLUMN {col_name} TEXT")
+
+
+def count_verified_rows(rows: List[sqlite3.Row]) -> Tuple[int, int]:
+    """
+    统计给定记录中有 verify_status == 'VERIFIED' 的笔数与总笔数（兼容未迁移的历史库）。
+    """
+    total = len(rows)
+    verified = 0
+    for r in rows:
+        keys = r.keys() if hasattr(r, "keys") else ()
+        if "verify_status" in keys and r["verify_status"] == "VERIFIED":
+            verified += 1
+    return verified, total
+
+
+def extract_resolution_source(market: dict, event: dict) -> str:
+    """
+    提取盘口官方结算源：
+    1. 优先用 market.resolutionSource / event.resolutionSource；
+    2. 为空时从 description 中抽取第一个 URL；
+    3. 仍抽不到时用 market:<id> 单独成键（绝不退化为共用键 "(见描述)"）。
+    """
+    raw = str(market.get("resolutionSource") or event.get("resolutionSource") or "").strip()
+    if raw and raw != "(见描述)":
+        return raw
+    desc = str(market.get("description") or event.get("description") or "")
+    m_url = re.search(r"https?://[^\s)\]'\"<>]+", desc)
+    if m_url:
+        return m_url.group(0).rstrip(".,;:")
+    mid = str(market.get("id") or "")
+    return f"market:{mid}" if mid else "market:unknown"
+
+
+def get_source_keys(
+    resolution_source: Optional[str],
+    slug: Optional[str],
+    market_id: Optional[str] = None,
+) -> Tuple[str, str]:
     """
     提取同源相关性主键：(resolution_source 的 netloc+path[+稳定站点参数], slug 去数字前缀)。
     - 例如 portwatch.imf.org/pages/cb585622...（霍尔木兹）与 44d73fd0...（巴拿马）不同键；
-    - 例如 aviationweather.gov/api/data/metar?ids=kord 与 ids=eglc / ids=ksfo 按站点区分，3 城市分开。
+    - 例如 aviationweather.gov/api/data/metar?ids=kord 与 ids=eglc / ids=ksfo 按站点区分，3 城市分开；
+    - 无有效数据源或历史占位 "(见描述)" 时退化为 market:<id> 单独成键，避免多盘误共用同一键。
     """
     src = (resolution_source or "").strip().lower()
-    if src.startswith("http"):
+    if not src or src == "(见描述)":
+        src_key = f"market:{market_id}" if market_id else ""
+    elif src.startswith("http"):
         u = urlparse(src)
         base = u.netloc.lower() + u.path.lower().rstrip("/")
         qs = parse_qs(u.query)
@@ -378,7 +432,7 @@ def extract_true_end_dt(market: dict, event: dict) -> Optional[datetime]:
     if m:
         url_dt = parse_iso(m.group(1))
         if url_dt:
-            true_dt = url_dt - timedelta(hours=2, minutes=30)
+            true_dt = url_dt - timedelta(hours=2, minutes=55)
             return max(end_dt, true_dt) if end_dt else true_dt
 
     if fee_type == "weather_fees" and end_dt and end_dt.hour == 12 and end_dt.minute == 0:
@@ -601,6 +655,7 @@ def run_scan(
     max_hours: float = 48.0,
     min_depth_usd: float = 20.0,
     min_net_roi_pct: float = 0.3,
+    residual_risk_pct: float = RESIDUAL_RISK_PCT,
     include_caution: bool = False,
     include_live: bool = False,
     include_near: bool = False,
@@ -699,11 +754,12 @@ def run_scan(
         lockup_days = max(est_lockup_hours / 24.0, 1e-6)
         sort_ev_per_day = expected_net_usd_market / lockup_days
 
-        res_src = m.get("resolutionSource") or ev.get("resolutionSource") or "(见描述)"
+        res_src = extract_resolution_source(m, ev)
         slug = ev.get("slug") or m.get("slug") or ""
 
         results.append({
             "market_id": str(m.get("id")),
+            "market_obj": m,
             "condition_id": m.get("conditionId") or "",
             "token_id": c["token_id"],
             "slug": slug,
@@ -727,6 +783,7 @@ def run_scan(
             "shares": sim["shares"],
             "depth_below_cap_usd": sim["depth_below_cap_usd"],
             "fee_rate": fee_rate,
+            "fee_per_share": fee_per_share,
             "taker_fee_usd": taker_fee_usd,
             "taker_net_usd": taker_net_usd,
             "expected_net_usd_market": expected_net_usd_market,
@@ -802,6 +859,10 @@ def run_scan(
     best_sort_score = results[0]["sort_ev_per_day"] if results else 0.0
     recorded_cnt = 0
     skipped_cap_notes: List[str] = []
+    skipped_verify_notes: List[str] = []
+    verify_passed = 0
+    verify_refuted = 0
+    verify_unverifiable = 0
     to_insert: List[Tuple[Any, ...]] = []
 
     if record:
@@ -829,10 +890,28 @@ def run_scan(
             if (str(r["market_id"]), str(r["token_id"])) in existing_keys:
                 continue
 
+            # 独立事实核验层（fail-closed：仅 VERIFIED 才允许进入写库流程）
+            vr: VerifyResult = verify_outcome(r["market_obj"], r["outcome"])
+            if vr.status != "VERIFIED":
+                if vr.status == "REFUTED":
+                    verify_refuted += 1
+                else:
+                    verify_unverifiable += 1
+                skipped_verify_notes.append(f"VERIFY_{vr.status}({r['market_id']}:{r['outcome']}):{vr.source}")
+                continue
+            verify_passed += 1
+
+            # 残余风险闸门: (1 - ask) - fee_per_share > RESIDUAL_RISK_PCT * ask
+            ask_p = float(r["vwap_ask"])
+            fee_ps = float(r.get("fee_per_share") or 0.0)
+            if (1.0 - ask_p) - fee_ps <= residual_risk_pct * ask_p:
+                skipped_verify_notes.append(f"RESIDUAL_RISK({r['market_id']}:ask={ask_p:.4f})")
+                continue
+
             locked_cost = sum(p["cost"] for p in open_positions.values())
             equity = cur_cash + locked_cost
             avail = min(cur_cash, equity * 0.35, float(r["fill_usd"]))
-            src_key, slug_key = get_source_keys(r["resolution_source"], r["slug"])
+            src_key, slug_key = get_source_keys(r["resolution_source"], r["slug"], market_id=r["market_id"])
 
             exceeds_total_exposure = (locked_cost + avail) > (equity * MAX_TOTAL_EXPOSURE_PCT + 1e-9)
             same_source_cnt = sum(
@@ -853,7 +932,7 @@ def run_scan(
                 r["question"], r["outcome"], r["safety_tier"], r["stage"], r["resolution_source"],
                 r["end_date"], budget_usd, r["fill_usd"], r["shares"], r["best_ask"], r["vwap_ask"],
                 r["fee_rate"], r["taker_fee_usd"], r["expected_net_usd_market"], r["est_lockup_hours"],
-                0.0,
+                0.0, vr.status, vr.source, vr.evidence, vr.checked_at,
             ))
             cur_cash -= avail
             open_positions[-len(to_insert)] = {
@@ -865,6 +944,7 @@ def run_scan(
 
         if to_insert:
             conn = init_db()
+            ensure_paper_trades_verify_columns(conn)
             for params in to_insert:
                 try:
                     before_changes = conn.total_changes
@@ -873,8 +953,9 @@ def run_scan(
                             created_at, market_id, condition_id, token_id, slug, question, outcome,
                             safety_tier, stage, resolution_source, end_date,
                             budget_usd, fill_usd, shares, best_ask, vwap_ask, fee_rate,
-                            taker_fee_usd, expected_net_usd, est_lockup_hours, est_apr_pct, status, notes
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', NULL)
+                            taker_fee_usd, expected_net_usd, est_lockup_hours, est_apr_pct, status, notes,
+                            verify_status, verify_source, verify_evidence, verified_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', NULL, ?, ?, ?, ?)
                     """, params)
                     if conn.total_changes > before_changes:
                         recorded_cnt += 1
@@ -883,7 +964,8 @@ def run_scan(
             conn.commit()
             conn.close()
 
-    notes_str = "; ".join(skipped_cap_notes) if skipped_cap_notes else None
+    all_notes = skipped_verify_notes + skipped_cap_notes
+    notes_str = "; ".join(all_notes) if all_notes else None
     append_scan_log_jsonl({
         "scanned_at": utc_now().isoformat(),
         "markets_scanned": total_scanned,
@@ -894,6 +976,7 @@ def run_scan(
     })
 
     if record:
+        print(f" [验证] 通过 {verify_passed} / 拒绝 {verify_refuted} / 无法验证 {verify_unverifiable}")
         print(f" [模拟盘] 新增入库 {recorded_cnt} 笔，闸门跳过 {len(skipped_cap_notes)} 笔（扫描日志已追加至 scan_logs.jsonl）。")
     return results
 
@@ -907,7 +990,7 @@ def replay_wallet_state(
     """
     严格按时间顺序离线回放真实小资金钱包：
     - 单笔上限: avail = min(cash, equity * max_pos_pct, fill_usd)（保持 35% 不变）
-    - 闸门 a: 总敞口上限 sum(在途 cost) + avail <= equity * MAX_TOTAL_EXPOSURE_PCT (60%)
+    - 闸门 a: 总敞口上限 sum(在途 cost) + avail <= equity * MAX_TOTAL_EXPOSURE_PCT (70%)
     - 闸门 b: 同源上限 同一 resolution_source / slug 去数字前缀在途 <= MAX_SAME_SOURCE_POSITIONS (1)
     - 在途预期值严格按市场概率口径 calc_market_expected_net_usd() 累加（绝不按 100% 全赢）
     """
@@ -938,7 +1021,7 @@ def replay_wallet_state(
             equity = cash + locked
             max_pos = equity * max_pos_pct
             avail = min(cash, max_pos, float(r["fill_usd"]))
-            src_key, slug_key = get_source_keys(r["resolution_source"], r["slug"])
+            src_key, slug_key = get_source_keys(r["resolution_source"], r["slug"], market_id=str(r["market_id"]))
             day = str(r["created_at"])[:10]
 
             if avail < 10.0 or float(r["fill_usd"]) <= 0:
@@ -1039,7 +1122,7 @@ def print_wallet_simulation(
     verbose: bool = False,
 ) -> Dict[str, Any]:
     """
-    【B 真实钱包回放】打印按 35% 单票上限 + 60% 总敞口上限 + 同源 1 笔上限的真实钱包收益。
+    【B 真实钱包回放】打印按 35% 单票上限 + 70% 总敞口上限 + 同源 1 笔上限的真实钱包收益。
     """
     st = replay_wallet_state(
         all_rows,
@@ -1103,6 +1186,39 @@ def is_market_proposed_unfinalized(market: dict) -> bool:
     uma_list = [str(s).lower() for s in safe_json_loads(market.get("umaResolutionStatuses"), [])]
     uma_status = str(market.get("umaResolutionStatus") or market.get("resolutionStatus") or "").lower()
     return ("proposed" in uma_list) and (uma_status != "resolved")
+
+
+def summarize_verifiable_coverage_by_feetype(rows: List[sqlite3.Row]) -> str:
+    """
+    按 feeType 分组统计「已有独立验证器覆盖」的比例（不依赖联网，直接由 resolution_source / question / stage 推断）。
+    """
+    groups: Dict[str, List[bool]] = {}
+    for r in rows:
+        src = str(r["resolution_source"] or "").lower()
+        q = str(r["question"] or "").lower()
+        st = str(r["stage"] or "")
+        if "aviationweather.gov" in src or "highest temperature" in q:
+            ft = "weather_fees"
+            supported = "aviationweather.gov" in src
+        elif st == "ENDED_WAITING_SETTLE" or any(d in src for d in ("nba.com", "ncaa.com", "nfl.com", "nhl.com", "mlb.com")) or "o/u" in q or "spread:" in q:
+            ft = "sports_fees_v3"
+            supported = any(d in src for d in ("nba.com", "wnba.com", "ncaa.com", "nfl.com", "nhl.com", "mlb.com"))
+        elif "portwatch.imf.org" in src or "fear-and-greed" in src or "unemployment" in q or "ships transit" in q:
+            ft = "economics_fees"
+            supported = "portwatch.imf.org" in src
+        else:
+            ft = "other"
+            supported = False
+        groups.setdefault(ft, []).append(supported)
+
+    parts = []
+    for ft in sorted(groups.keys()):
+        arr = groups[ft]
+        sup = sum(1 for x in arr if x)
+        tot = len(arr)
+        pct = (sup / tot * 100.0) if tot else 0.0
+        parts.append(f"{ft}: {sup}/{tot} ({pct:.0f}%)")
+    return " | ".join(parts) if parts else "无记录"
 
 
 def settle_paper_trades(
@@ -1225,6 +1341,9 @@ def settle_paper_trades(
             f"min={lockup_stats['min']:.2f}h / median={lockup_stats['median']:.2f}h / max={lockup_stats['max']:.2f}h"
         )
     print(f" 持仓中预期净利(市场概率口径): ${expected_open_mkt_usd:+.2f} (¥{expected_open_mkt_usd*USD_TO_CNY:+.1f})")
+    v_cnt, v_total = count_verified_rows(all_rows)
+    print(f" 验证覆盖: {v_cnt}/{v_total} 笔有 VERIFIED 记录")
+    print(f" 可验证覆盖率(按 feeType): {summarize_verifiable_coverage_by_feetype(all_rows)}")
     if proposed:
         print(" [UMA Proposed 未终审单列，不计入已结算胜率]")
         for p in proposed:
@@ -1280,6 +1399,8 @@ def run_offline_replay(
     )
     dec21_taken = [t for t in st["taken_log"] if t["day"] == "2026-12-21"]
     print(f" [验收摘要] 12-21 批次实开笔数: {len(dec21_taken)} 笔 | 在途占权益峰值: {st['peak_exposure_pct']:.2f}% (上限 {MAX_TOTAL_EXPOSURE_PCT*100:.0f}%)")
+    v_cnt, v_total = count_verified_rows(all_rows)
+    print(f" 验证覆盖: {v_cnt}/{v_total} 笔有 VERIFIED 记录")
 
 
 def main() -> None:
@@ -1295,6 +1416,12 @@ def main() -> None:
         type=float,
         default=DEFAULT_COST_PER_ROUNDTRIP_PCT,
         help="单轮充提/桥接/滑点综合成本(%%)，默认 0.5%% (可由环境变量 COST_PER_ROUNDTRIP 覆盖)",
+    )
+    parser.add_argument(
+        "--residual-risk-pct",
+        type=float,
+        default=RESIDUAL_RISK_PCT,
+        help="残余风险闸门比例，默认 0.003 (0.3%%，可由环境变量 RESIDUAL_RISK_PCT 覆盖)",
     )
     parser.add_argument("--include-caution", action="store_true", help="同时展示需人工核对条款的盘口")
     parser.add_argument("--include-live", action="store_true", help="同时展示进行中的体育直播盘(仅观察)")
@@ -1321,6 +1448,7 @@ def main() -> None:
                     max_hours=args.max_hours,
                     min_depth_usd=args.min_depth,
                     min_net_roi_pct=args.min_roi,
+                    residual_risk_pct=args.residual_risk_pct,
                     include_caution=args.include_caution,
                     include_live=args.include_live,
                     include_near=args.include_near,
@@ -1347,6 +1475,7 @@ def main() -> None:
         max_hours=args.max_hours,
         min_depth_usd=args.min_depth,
         min_net_roi_pct=args.min_roi,
+        residual_risk_pct=args.residual_risk_pct,
         include_caution=args.include_caution,
         include_live=args.include_live,
         include_near=args.include_near,
