@@ -2,9 +2,13 @@ name: Polymarket Endgame Dry-Run (24/7 Cloud)
 
 on:
   schedule:
-    # 每 15 分钟自动云端扫描 + 记入模拟盘 + 回查结算（Public 仓库无限免费分钟数）
-    - cron: "*/15 * * * *"
+    # 每 5 分钟自动云端扫描 + 记入模拟盘 + 回查结算（Public 仓库无限免费分钟数）
+    - cron: "*/5 * * * *"
   workflow_dispatch:
+
+concurrency:
+  group: endgame-dryrun-scan
+  cancel-in-progress: false
 
 permissions:
   contents: write
